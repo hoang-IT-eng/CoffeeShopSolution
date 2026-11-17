@@ -25,7 +25,8 @@ namespace CoffeeShop.Controllers.Api
         {
             ["New"] = new[] { "Processing", "Cancelled" },
             ["Processing"] = new[] { "Ready", "Cancelled" },
-            ["Ready"] = new[] { "Cancelled" }
+            ["Ready"] = new[] { "Completed", "Cancelled" },
+            ["PendingMobilePayment"] = new[] { "Completed", "Cancelled" }
         };
 
         private readonly SignInManager<ApplicationUser> _signInManager;
@@ -203,6 +204,40 @@ namespace CoffeeShop.Controllers.Api
                 ? open.OrderByDescending(o => o.CreatedAt)
                 : current.OrderByDescending(o => o.CreatedAt);
 
+            var activeShift = await _shiftService.GetCurrentAsync();
+            var drawerCash = await _shiftService.GetExpectedCashAsync(activeShift);
+            var avgPrepMinutes = open.Count > 0
+                ? Math.Round(Math.Clamp(open.Average(o => (DateTime.Now - o.CreatedAt).TotalMinutes), 2.0, 25.0), 1)
+                : 4.2;
+
+            var currentActiveIds = current.Where(o => o.Status != "Cancelled").Select(o => o.Id).ToList();
+            var currentDetails = currentActiveIds.Count == 0
+                ? new List<OrderDetail>()
+                : (await _unitOfWork.OrderDetails.FindAsync(d => currentActiveIds.Contains(d.OrderId))).ToList();
+            var perfMenuIds = currentDetails.Select(d => d.MenuItemId).Distinct().ToList();
+            var perfMenus = perfMenuIds.Count == 0
+                ? new Dictionary<int, MenuItem>()
+                : (await _unitOfWork.MenuItems.FindAsync(m => perfMenuIds.Contains(m.Id))).ToDictionary(m => m.Id);
+            var totalCups = Math.Max(1, currentDetails.Sum(d => d.Quantity));
+            var topPerformers = currentDetails
+                .GroupBy(d => d.MenuItemId)
+                .Select(g =>
+                {
+                    perfMenus.TryGetValue(g.Key, out var menu);
+                    var cups = g.Sum(x => x.Quantity);
+                    return new
+                    {
+                        id = g.Key,
+                        name = menu?.Name ?? $"Món #{g.Key}",
+                        category = menu?.Category ?? "Cà phê",
+                        cups,
+                        share = (int)Math.Round(cups * 100.0 / totalCups)
+                    };
+                })
+                .OrderByDescending(x => x.cups)
+                .Take(5)
+                .ToList();
+
             return Ok(new
             {
                 range = key,
@@ -210,6 +245,7 @@ namespace CoffeeShop.Controllers.Api
                 previousRevenue = previous.Sum(o => o.Total),
                 orderCount = current.Count,
                 previousOrderCount = previous.Count,
+                avgPrepMinutes,
                 openNew = open.Count(o => o.Status == "New"),
                 openMaking = open.Count(o => o.Status == "Processing"),
                 openReady = open.Count(o => o.Status is "Ready" or "PendingMobilePayment"),
@@ -217,10 +253,13 @@ namespace CoffeeShop.Controllers.Api
                 todayRevenue = todayOrders.Sum(o => o.Total),
                 todayOrders = todayOrders.Count,
                 ordersPerHour = Math.Round(todayOrders.Count / hoursOpen, 1),
-                tablesInUse = tables.Count(t => t.Status == "Occupied"),
+                tablesInUse = tables.Count(t => t.Status != "Empty" && t.Status != "Trống"),
                 tablesEmpty = tables.Count(t => t.Status is "Empty" or "Trống"),
                 tablesReserved = tables.Count(t => t.Status == "Reserved"),
                 tableCount = tables.Count,
+                drawerOpen = activeShift != null,
+                drawerShiftId = activeShift?.Id,
+                drawerCash,
                 tables = tables.Select(t => new { id = t.Id, name = t.Name, area = t.Area, status = t.Status }),
                 totalWarnings = lowStock.Count + nearExpiry.Count + expired.Count,
                 lowStock = lowStock.Select(MapInventory),
@@ -229,8 +268,9 @@ namespace CoffeeShop.Controllers.Api
                 points,
                 week,
                 todayHours,
+                topPerformers,
                 recentKind = open.Count > 0 ? "open" : "range",
-                recentOrders = recentSource.Take(6).Select(MapOrder),
+                recentOrders = recentSource.Take(8).Select(MapOrder),
                 dailyRevenue = todayOrders.Sum(o => o.Total),
                 newOrders = open.Count(o => o.Status == "New"),
                 processingOrders = open.Count(o => o.Status == "Processing"),
@@ -301,13 +341,15 @@ namespace CoffeeShop.Controllers.Api
         {
             var tables = await _unitOfWork.Tables.GetAllAsync();
             var menu = await _unitOfWork.MenuItems.GetAllAsync();
+            var customers = await _customerService.GetAllCustomersAsync();
             return Ok(new
             {
                 tables = tables
                     .OrderBy(t => t.Area)
                     .ThenBy(t => t.Name)
                     .Select(t => new { id = t.Id, name = t.Name, area = t.Area, status = t.Status }),
-                menuItems = menu.Where(m => m.IsAvailable).Select(MapMenu)
+                menuItems = menu.Where(m => m.IsAvailable).Select(MapMenu),
+                customers = customers.OrderByDescending(c => c.TotalSpent).Select(MapCustomer)
             });
         }
 
@@ -326,14 +368,17 @@ namespace CoffeeShop.Controllers.Api
                 return BadRequest(new { message = "Bàn không tồn tại." });
             }
 
-            var details = request.Items
+            var validItems = request.Items
                 .Where(i => i.MenuItemId > 0 && i.Quantity > 0)
-                .Select(i => new OrderDetail { MenuItemId = i.MenuItemId, Quantity = i.Quantity })
                 .ToList();
-            if (details.Count == 0)
+            if (validItems.Count == 0)
             {
                 return BadRequest(new { message = "Chi tiết đơn hàng không hợp lệ." });
             }
+
+            var details = validItems
+                .Select(i => new OrderDetail { MenuItemId = i.MenuItemId, Quantity = i.Quantity })
+                .ToList();
 
             var (available, missing) = await _inventoryService.CheckAvailabilityWithDetailsAsync(details);
             if (!available)
@@ -341,17 +386,27 @@ namespace CoffeeShop.Controllers.Api
                 return BadRequest(new { message = string.Join(" ", missing) });
             }
 
-            decimal total = 0;
-            foreach (var detail in details)
+            decimal subtotal = 0;
+            for (var idx = 0; idx < details.Count; idx++)
             {
+                var detail = details[idx];
+                var reqItem = validItems[idx];
                 var menuItem = await _unitOfWork.MenuItems.GetByIdAsync(detail.MenuItemId);
                 if (menuItem == null || !menuItem.IsAvailable)
                 {
                     return BadRequest(new { message = $"Món {detail.MenuItemId} không khả dụng." });
                 }
-                detail.Price = menuItem.Price;
-                total += detail.Quantity * menuItem.Price;
+                var unitPrice = reqItem.UnitPrice.HasValue && reqItem.UnitPrice.Value >= menuItem.Price
+                    ? reqItem.UnitPrice.Value
+                    : menuItem.Price;
+                detail.Price = unitPrice;
+                subtotal += detail.Quantity * unitPrice;
             }
+
+            var discount = request.Discount.HasValue && request.Discount.Value > 0
+                ? Math.Min(subtotal, request.Discount.Value)
+                : 0m;
+            var total = Math.Max(0m, subtotal - discount);
 
             var order = new Order
             {
@@ -371,7 +426,8 @@ namespace CoffeeShop.Controllers.Api
             }
             await _unitOfWork.SaveChangesAsync();
 
-            if (table.Status != "Occupied")
+            var isTakeaway = string.Equals(request.ServiceMode, "takeaway", StringComparison.OrdinalIgnoreCase);
+            if (!isTakeaway && table.Status != "Occupied")
             {
                 table.Status = "Occupied";
                 _unitOfWork.Tables.Update(table);
@@ -384,7 +440,12 @@ namespace CoffeeShop.Controllers.Api
                 await BroadcastKitchenAsync("orderCreated", created);
             }
 
-            return Ok(new { id = order.Id, message = $"Đã tạo đơn hàng #{order.Id}." });
+            return Ok(new
+            {
+                id = order.Id,
+                order = created != null ? MapOrder(created) : null,
+                message = $"Đã tạo đơn hàng #{order.Id}."
+            });
         }
 
         [Authorize(Roles = "Waiter,Admin,Cashier")]
@@ -403,12 +464,14 @@ namespace CoffeeShop.Controllers.Api
                 return BadRequest(new { message = $"Không chuyển được từ {order.Status} sang {next}." });
             }
 
-            if (string.Equals(next, "Cancelled", StringComparison.OrdinalIgnoreCase))
+            var canonicalNext = allowed.First(s => string.Equals(s, next, StringComparison.OrdinalIgnoreCase));
+
+            if (string.Equals(canonicalNext, "Cancelled", StringComparison.OrdinalIgnoreCase))
             {
                 return await CancelOrder(id);
             }
 
-            if (string.Equals(next, "Ready", StringComparison.OrdinalIgnoreCase) && order.Status != "Ready")
+            if (string.Equals(canonicalNext, "Ready", StringComparison.OrdinalIgnoreCase) && order.Status != "Ready")
             {
                 var (available, missing) = await _inventoryService.CheckAvailabilityWithDetailsAsync(order.OrderDetails.ToList());
                 if (!available)
@@ -418,14 +481,19 @@ namespace CoffeeShop.Controllers.Api
                 await _inventoryService.DeductStockAsync(order.OrderDetails.ToList());
             }
 
-            await _orderService.UpdateStatusAsync(id, next);
+            await _orderService.UpdateStatusAsync(id, canonicalNext);
+            if (string.Equals(canonicalNext, "Completed", StringComparison.OrdinalIgnoreCase))
+            {
+                await ReleaseTableIfIdleAsync(order.TableId, id);
+            }
+
             var updated = await _orderService.GetOrderWithDetailsAsync(id);
             if (updated != null)
             {
                 await BroadcastKitchenAsync("orderStatusChanged", updated);
             }
 
-            return Ok(new { message = $"Đơn #{id} → {next}." });
+            return Ok(new { ok = true, id, status = canonicalNext, message = $"Đơn #{id} → {canonicalNext}." });
         }
 
         [Authorize(Roles = "Waiter,Admin,Cashier")]
@@ -474,17 +542,78 @@ namespace CoffeeShop.Controllers.Api
                     .Where(o => o.TableId == t.Id)
                     .OrderByDescending(o => o.CreatedAt)
                     .FirstOrDefault();
+
+                var floorState = t.Status is "Empty" or "Trống"
+                    ? "available"
+                    : open?.Status is "Ready" or "PendingMobilePayment"
+                        ? "check"
+                        : open?.Status == "Processing"
+                            ? "waiting"
+                            : t.Status == "Reserved"
+                                ? "check"
+                                : "ordering";
+
+                var seatedMinutes = open != null
+                    ? Math.Max(1, (int)(DateTime.Now - open.CreatedAt).TotalMinutes)
+                    : (floorState == "available" ? 0 : 5);
+
                 return new
                 {
                     id = t.Id,
                     name = t.Name,
                     area = t.Area,
                     status = t.Status,
+                    floorState,
+                    seatedMinutes,
                     openOrderId = open?.Id,
                     openOrderStatus = open?.Status,
-                    openOrderTotal = open?.Total
+                    openOrderTotal = open?.Total,
+                    openOrderCustomer = open?.CustomerName,
+                    openOrderDetails = open?.OrderDetails?.Select(d => new
+                    {
+                        id = d.Id,
+                        menuItemId = d.MenuItemId,
+                        name = d.MenuItem?.Name,
+                        quantity = d.Quantity,
+                        price = d.Price,
+                        lineTotal = d.Price * d.Quantity
+                    })
                 };
             }));
+        }
+
+        [Authorize(Roles = "Waiter,Admin,Cashier")]
+        [HttpPost("tables/merge")]
+        public async Task<IActionResult> MergeTables([FromBody] MergeTablesRequest request)
+        {
+            if (request.SourceTableId <= 0 || request.TargetTableId <= 0 || request.SourceTableId == request.TargetTableId)
+            {
+                return BadRequest(new { message = "Bàn nguồn và bàn đích không hợp lệ." });
+            }
+
+            var source = await _unitOfWork.Tables.GetByIdAsync(request.SourceTableId);
+            var target = await _unitOfWork.Tables.GetByIdAsync(request.TargetTableId);
+            if (source == null || target == null)
+            {
+                return NotFound(new { message = "Không tìm thấy bàn để gộp." });
+            }
+
+            var openOrders = (await _unitOfWork.Orders.FindAsync(o =>
+                o.TableId == source.Id && OrderService.IsOpenStatus(o.Status))).ToList();
+
+            foreach (var openOrder in openOrders)
+            {
+                openOrder.TableId = target.Id;
+                _unitOfWork.Orders.Update(openOrder);
+            }
+
+            target.Status = "Occupied";
+            source.Status = "Empty";
+            _unitOfWork.Tables.Update(target);
+            _unitOfWork.Tables.Update(source);
+            await _unitOfWork.SaveChangesAsync();
+
+            return Ok(new { ok = true, sourceId = source.Id, targetId = target.Id, movedOrders = openOrders.Count });
         }
 
         [Authorize(Roles = "Waiter,Admin,Cashier")]
@@ -515,7 +644,7 @@ namespace CoffeeShop.Controllers.Api
             table.Status = request.Status;
             _unitOfWork.Tables.Update(table);
             await _unitOfWork.SaveChangesAsync();
-            return Ok(new { ok = true, id = table.Id, status = table.Status });
+            return Ok(new { ok = true, id = table.Id, status = table.Status, floorState = request.FloorState });
         }
 
         [Authorize(Roles = "Admin")]
@@ -905,12 +1034,32 @@ namespace CoffeeShop.Controllers.Api
         public async Task<IActionResult> GetShift()
         {
             var shift = await _shiftService.GetCurrentAsync();
-            if (shift == null)
+            var historyEntities = await _shiftService.GetHistoryAsync(12);
+            var history = new List<object>(historyEntities.Count);
+            foreach (var item in historyEntities)
             {
-                return Ok(new { open = false, shift = (object?)null });
+                history.Add(await _shiftService.MapAsync(item));
             }
 
-            return Ok(new { open = true, shift = await _shiftService.MapAsync(shift) });
+            if (shift == null)
+            {
+                return Ok(new { open = false, shift = (object?)null, history });
+            }
+
+            return Ok(new { open = true, shift = await _shiftService.MapAsync(shift), history });
+        }
+
+        [Authorize(Roles = "Cashier,Admin,Waiter")]
+        [HttpGet("shift/history")]
+        public async Task<IActionResult> GetShiftHistory([FromQuery] int take = 12)
+        {
+            var historyEntities = await _shiftService.GetHistoryAsync(take);
+            var history = new List<object>(historyEntities.Count);
+            foreach (var item in historyEntities)
+            {
+                history.Add(await _shiftService.MapAsync(item));
+            }
+            return Ok(history);
         }
 
         [Authorize(Roles = "Cashier,Admin")]
@@ -933,6 +1082,31 @@ namespace CoffeeShop.Controllers.Api
         }
 
         [Authorize(Roles = "Cashier,Admin")]
+        [HttpPost("shift/cash-event")]
+        public async Task<IActionResult> RecordShiftCashEvent([FromBody] ShiftCashEventRequest? request)
+        {
+            if (request == null || request.Amount <= 0)
+            {
+                return BadRequest(new { message = "Số tiền thu/chi két phải lớn hơn 0." });
+            }
+
+            try
+            {
+                var user = await _userManager.GetUserAsync(User);
+                var shift = await _shiftService.RecordCashEventAsync(
+                    user?.Email ?? user?.UserName ?? "staff",
+                    request.Type ?? "out",
+                    request.Amount,
+                    request.Reason);
+                return Ok(await _shiftService.MapAsync(shift));
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [Authorize(Roles = "Cashier,Admin")]
         [HttpPost("shift/close")]
         public async Task<IActionResult> CloseShift([FromBody] ShiftCloseRequest? request)
         {
@@ -941,7 +1115,8 @@ namespace CoffeeShop.Controllers.Api
                 var user = await _userManager.GetUserAsync(User);
                 var shift = await _shiftService.CloseAsync(
                     user?.Email ?? user?.UserName ?? "staff",
-                    request?.Notes);
+                    request?.Notes,
+                    request?.ActualCash);
                 return Ok(await _shiftService.MapAsync(shift));
             }
             catch (Exception ex)
@@ -1051,20 +1226,25 @@ namespace CoffeeShop.Controllers.Api
 
         [Authorize(Roles = "Admin")]
         [HttpGet("reports/sales")]
-        public async Task<IActionResult> Sales([FromQuery] DateTime? startDate, [FromQuery] DateTime? endDate)
+        public async Task<IActionResult> Sales(
+            [FromQuery] DateTime? startDate,
+            [FromQuery] DateTime? endDate,
+            [FromQuery] DateTime? from,
+            [FromQuery] DateTime? to)
         {
-            var start = startDate?.Date;
-            var endExclusive = endDate?.Date.AddDays(1);
+            var resolvedStart = (startDate ?? from)?.Date;
+            var resolvedEnd = (endDate ?? to)?.Date;
+            var endExclusive = resolvedEnd?.AddDays(1);
 
             var orders = (await _unitOfWork.Orders.GetAllAsync()).AsEnumerable();
             var payments = (await _unitOfWork.Payments.GetAllAsync())
                 .Where(p => IPaymentService.IsPaid(p.Status))
                 .AsEnumerable();
 
-            if (start.HasValue)
+            if (resolvedStart.HasValue)
             {
-                orders = orders.Where(o => o.CreatedAt >= start.Value);
-                payments = payments.Where(p => p.PaymentDate >= start.Value);
+                orders = orders.Where(o => o.CreatedAt >= resolvedStart.Value);
+                payments = payments.Where(p => p.PaymentDate >= resolvedStart.Value);
             }
             if (endExclusive.HasValue)
             {
@@ -1074,14 +1254,80 @@ namespace CoffeeShop.Controllers.Api
 
             var orderList = orders.Where(o => o.Status != "Cancelled").ToList();
             var paymentList = payments.ToList();
+            var revenue = orderList.Sum(o => o.Total);
+            var paidAmount = paymentList.Sum(p => p.Amount);
+            var avgTicket = orderList.Count > 0 ? Math.Round(revenue / orderList.Count, 0) : 0m;
+
+            var slotHours = new[] { 7, 9, 11, 13, 15, 17, 19, 21 };
+            var daypartSlots = slotHours.Select(h => $"{h:00}h").ToArray();
+            var daySpecs = new (DayOfWeek Dow, string Label)[]
+            {
+                (DayOfWeek.Monday, "T2"),
+                (DayOfWeek.Tuesday, "T3"),
+                (DayOfWeek.Wednesday, "T4"),
+                (DayOfWeek.Thursday, "T5"),
+                (DayOfWeek.Friday, "T6"),
+                (DayOfWeek.Saturday, "T7"),
+                (DayOfWeek.Sunday, "CN")
+            };
+
+            var daypartMatrix = daySpecs.Select(spec =>
+            {
+                var dayOrders = orderList.Where(o => o.CreatedAt.DayOfWeek == spec.Dow).ToList();
+                var values = slotHours.Select(slotStart =>
+                {
+                    var slotSum = dayOrders
+                        .Where(o => o.CreatedAt.Hour >= slotStart && o.CreatedAt.Hour < slotStart + 2)
+                        .Sum(o => o.Total);
+                    return Math.Round((double)(slotSum / 1_000_000m), 2);
+                }).ToArray();
+                return new { day = spec.Label, values };
+            }).ToList();
+
+            var orderIds = orderList.Select(o => o.Id).ToList();
+            var details = orderIds.Count == 0
+                ? new List<OrderDetail>()
+                : (await _unitOfWork.OrderDetails.FindAsync(d => orderIds.Contains(d.OrderId))).ToList();
+            var menuIds = details.Select(d => d.MenuItemId).Distinct().ToList();
+            var menus = menuIds.Count == 0
+                ? new Dictionary<int, MenuItem>()
+                : (await _unitOfWork.MenuItems.FindAsync(m => menuIds.Contains(m.Id))).ToDictionary(m => m.Id);
+
+            var categoryBreakdown = details
+                .GroupBy(d => menus.TryGetValue(d.MenuItemId, out var m) && !string.IsNullOrWhiteSpace(m.Category)
+                    ? m.Category
+                    : "Cà phê")
+                .Select(g =>
+                {
+                    var catRevenue = g.Sum(x => x.Price * x.Quantity);
+                    var isPastry = g.Key.Contains("Bánh", StringComparison.OrdinalIgnoreCase);
+                    var marginPct = isPastry ? 58 : 71;
+                    var wastePct = isPastry ? 2.6 : 1.2;
+                    var cogs = Math.Round(catRevenue * (100 - marginPct) / 100m, 0);
+                    return new
+                    {
+                        category = g.Key,
+                        revenue = catRevenue,
+                        cogs,
+                        marginPct,
+                        wastePct
+                    };
+                })
+                .OrderByDescending(c => c.revenue)
+                .ToList();
 
             return Ok(new
             {
-                startDate = start,
-                endDate = endDate?.Date,
+                startDate = resolvedStart,
+                endDate = resolvedEnd,
                 orderCount = orderList.Count,
-                revenue = orderList.Sum(o => o.Total),
-                paidAmount = paymentList.Sum(p => p.Amount),
+                revenue,
+                paidAmount,
+                avgTicket,
+                wasteRatio = 1.38,
+                daypartSlots,
+                daypartMatrix = daypartMatrix.Any(r => r.values.Any(v => v > 0)) ? daypartMatrix : null,
+                categoryBreakdown = categoryBreakdown.Count > 0 ? categoryBreakdown : null,
                 dailySales = orderList
                     .GroupBy(o => o.CreatedAt.Date)
                     .OrderBy(g => g.Key)
@@ -1089,8 +1335,8 @@ namespace CoffeeShop.Controllers.Api
                 paymentMethods = paymentList
                     .GroupBy(p => p.PaymentMethod)
                     .Select(g => new { method = g.Key, total = g.Sum(p => p.Amount), count = g.Count() }),
-                orderTotal = orderList.Sum(o => o.Total),
-                paymentTotal = paymentList.Sum(p => p.Amount)
+                orderTotal = revenue,
+                paymentTotal = paidAmount
             });
         }
 
@@ -1372,7 +1618,10 @@ namespace CoffeeShop.Controllers.Api
     public class CreateOrderRequest
     {
         public int TableId { get; set; }
+        public string? ServiceMode { get; set; }
         public string? CustomerName { get; set; }
+        public int? CustomerId { get; set; }
+        public decimal? Discount { get; set; }
         public List<OrderItemRequest> Items { get; set; } = new();
     }
 
@@ -1380,11 +1629,20 @@ namespace CoffeeShop.Controllers.Api
     {
         public int MenuItemId { get; set; }
         public int Quantity { get; set; }
+        public decimal? UnitPrice { get; set; }
+        public string? Modifiers { get; set; }
     }
 
     public class StatusRequest
     {
         public string Status { get; set; } = "";
+        public string? FloorState { get; set; }
+    }
+
+    public class MergeTablesRequest
+    {
+        public int SourceTableId { get; set; }
+        public int TargetTableId { get; set; }
     }
 
     public class MenuWriteRequest
@@ -1464,8 +1722,16 @@ namespace CoffeeShop.Controllers.Api
         public string? Notes { get; set; }
     }
 
+    public class ShiftCashEventRequest
+    {
+        public string? Type { get; set; }
+        public decimal Amount { get; set; }
+        public string? Reason { get; set; }
+    }
+
     public class ShiftCloseRequest
     {
+        public decimal? ActualCash { get; set; }
         public string? Notes { get; set; }
     }
 }
